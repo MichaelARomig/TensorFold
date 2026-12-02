@@ -1,4 +1,5 @@
 """Enforce workflow skip boundaries, cache/concurrency invariants, and PR-scoped /ci security."""
+import re
 import unittest
 from pathlib import Path
 
@@ -96,6 +97,19 @@ class WorkflowConditionTests(unittest.TestCase):
             for step in job["steps"]:
                 if "actions/checkout" in str(step.get("uses", "")):
                     self.assertIs(step.get("with", {}).get("persist-credentials"), False, job_name)
+
+    def test_all_workflows_pin_external_actions_by_full_commit_sha(self):
+        sha40 = re.compile(r"^[0-9a-f]{40}$")
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            for line_no, line in enumerate(path.read_text().splitlines(), 1):
+                match = re.search(r"\buses:\s*([^\s#]+)", line)
+                if not match:
+                    continue
+                ref = match.group(1).strip("'\"")
+                if ref.startswith(("./", "docker://")):
+                    continue
+                self.assertIn("@", ref, f"{path.name}:{line_no} {ref}")
+                self.assertRegex(ref.rsplit("@", 1)[1], sha40, f"{path.name}:{line_no} {ref}")
 
 
 if __name__ == "__main__":
