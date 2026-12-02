@@ -14,11 +14,11 @@ on:
 permissions:
   contents: read
 
-# A pull request's newer push cancels its older run, and newer lead/train-* dispatches cancel older trains instead of
-# stacking concurrent full-matrix runs. Pushes to main finish so main keeps a fresh .zig-cache (GitHub coalesces
-# queued main pushes to the newest tip), and the nightly schedule keeps a group of its own.
+# A pull request's newer push cancels its older run, and each lead/train-* branch keeps its own group: several landing
+# trains run at once, so a shared group would cancel one train's checks with another's. Pushes to main finish so main
+# keeps a fresh .zig-cache (GitHub coalesces queued main pushes to the newest tip); the nightly has a group of its own.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.event.pull_request.number || (startsWith(github.ref_name, 'lead/train-') && 'lead-train' || github.ref) }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'schedule' && github.ref != 'refs/heads/main' }}
 
 # 19 Nov: a landing train's PR (lead/train-*) skips these jobs. Our local CI runs the same checks on the train's

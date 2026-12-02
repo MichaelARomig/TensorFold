@@ -52,7 +52,9 @@ class WorkflowConditionTests(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".github/workflows/no-gpu.yml").read_text())
         conc = workflow["concurrency"]
         self.assertIn("refs/heads/main", str(conc["cancel-in-progress"]))
-        self.assertIn("lead/train-", str(conc["group"]))
+        # Several landing trains run at once: each train branch keeps its own group, so trains never cancel each other.
+        self.assertNotIn("lead-train", str(conc["group"]))
+        self.assertIn("github.ref", str(conc["group"]))
         for job_name in ("release-paths", "zig-macos-dev-tools"):
             for step in workflow["jobs"][job_name]["steps"]:
                 if "actions/cache/save" in str(step.get("uses", "")):
