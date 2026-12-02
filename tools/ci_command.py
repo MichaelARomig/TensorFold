@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Parse and validate /ci pull-request comment commands strictly before authorizing workflow dispatch."""
+"""Parse and validate /ci pull-request comment commands strictly before applying ci:<target> labels."""
 import argparse
 from dataclasses import dataclass
 import json
@@ -7,71 +7,51 @@ import os
 import re
 import sys
 
-TARGETS = ("fast", "full", "cuda-compile", "cuda-gpu")
-ALLOWED_SMS = {"80", "86", "89", "110", "120", "121"}
-DEFAULT_SMS = "80,86,89,120,121"
-SHA_TOKEN = re.compile(r"^[0-9a-f]{7,40}$")
-SM_TOKEN = re.compile(r"^sm=([0-9]+(?:,[0-9]+)*)$")
+TARGETS = ("fast", "full", "cuda-compile")
+SHA_TOKEN = re.compile(r"^[0-9a-f]{40}$")
 ALLOWED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
-GPU_PERMISSIONS = {"admin", "maintain", "write"}
-STANDARD_PERMISSIONS = {"admin", "maintain", "write", "triage"}
+ALLOWED_PERMISSIONS = {"admin", "maintain", "write"}
 
 
 @dataclass(frozen=True)
 class Command:
     target: str
-    sms: str
-    sha_prefix: str
+    sha: str
 
 
 def parse_comment(body):
-    """Return a validated Command if the first non-empty line is a /ci directive, else None."""
+    """Return a validated Command if the first non-empty line is a /ci <target> <40-hex-sha> directive, else None."""
     if not body:
         return None
     line = next((row.strip() for row in body.splitlines() if row.strip()), "")
     parts = line.split()
     if not parts or parts[0] != "/ci":
         return None
-    if len(parts) == 1:
-        return Command(target="fast", sms=DEFAULT_SMS, sha_prefix="")
+    if len(parts) != 3:
+        raise ValueError(f"usage: /ci <{'|'.join(TARGETS)}> <40-char-head-sha>")
     target = parts[1].lower()
     if target not in TARGETS:
         raise ValueError(f"unsupported /ci target {parts[1]!r}; expected one of: {', '.join(TARGETS)}")
-    sms = DEFAULT_SMS
-    sha_prefix = ""
-    for token in parts[2:]:
-        sm_match = SM_TOKEN.match(token)
-        if sm_match:
-            values = sm_match.group(1).split(",")
-            bad = [v for v in values if v not in ALLOWED_SMS]
-            if bad:
-                raise ValueError(f"unsupported SM target(s): {', '.join(bad)}; allowed: {', '.join(sorted(ALLOWED_SMS))}")
-            sms = ",".join(dict.fromkeys(values))
-            continue
-        if SHA_TOKEN.match(token):
-            if sha_prefix:
-                raise ValueError("at most one commit SHA prefix may be supplied")
-            sha_prefix = token
-            continue
-        raise ValueError(f"unrecognized /ci argument {token!r}")
-    return Command(target=target, sms=sms, sha_prefix=sha_prefix)
+    sha = parts[2].lower()
+    if not SHA_TOKEN.fullmatch(sha):
+        raise ValueError("a full 40-character lowercase hex commit SHA is required")
+    return Command(target=target, sha=sha)
 
 
 def authorize(command, association, permission, head_sha):
-    """Verify reviewer authorization and optional SHA pin; raise ValueError on any mismatch."""
-    if not re.fullmatch(r"[0-9a-f]{40}", head_sha or ""):
+    """Verify write/maintain/admin authorization and exact 40-char SHA match; raise ValueError on mismatch."""
+    if not SHA_TOKEN.fullmatch(head_sha or ""):
         raise ValueError("PR head SHA must be a 40-character lowercase hex digest")
     if association not in ALLOWED_ASSOCIATIONS:
         raise ValueError(f"commenter association {association!r} is not authorized to trigger /ci")
-    allowed = GPU_PERMISSIONS if command.target == "cuda-gpu" else STANDARD_PERMISSIONS
-    if permission not in allowed:
+    if permission not in ALLOWED_PERMISSIONS:
         raise ValueError(f"repository permission {permission!r} cannot trigger /ci {command.target}")
-    if command.sha_prefix and not head_sha.startswith(command.sha_prefix):
-        raise ValueError(f"PR head {head_sha[:12]} does not match pinned SHA {command.sha_prefix}")
+    if head_sha != command.sha:
+        raise ValueError(f"PR head {head_sha[:12]} does not match pinned SHA {command.sha[:12]}")
     return {
         "authorized": "true",
         "target": command.target,
-        "sms": command.sms,
+        "label": f"ci:{command.target}",
         "sha": head_sha,
     }
 
@@ -90,7 +70,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--body-env", default="COMMENT_BODY", help="env var holding the PR comment body")
     parser.add_argument("--association", default="", help="GitHub comment author_association")
-    parser.add_argument("--permission", default="", help="GitHub collaborator permission (admin/maintain/write/triage)")
+    parser.add_argument("--permission", default="", help="GitHub collaborator permission (admin/maintain/write)")
     parser.add_argument("--head-sha", default="", help="resolved 40-char PR head commit SHA")
     parser.add_argument("--github-output", help="GITHUB_OUTPUT file to write validated outputs")
     args = parser.parse_args(argv)

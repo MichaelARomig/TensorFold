@@ -30,7 +30,8 @@ concurrency:
 # jobs only (comfyui installer, Linux benchmark clients, pytest, zig); zig-b, zig-windows, release-paths and the macOS
 # dev tools run on main, nightly and dispatch, where zig-b also starts from main's warm cache instead of a cold one.
 jobs:
-  # Classify PR changes with the base branch's own classifier so a fork PR cannot bypass checks by editing ci_scope.py.
+  # Classify PR changes with the base branch's classifier to skip irrelevant Linux jobs on docs/app/web PRs.
+  # A fork PR can still edit workflows in its own branch; full local CI on the landing train remains the merge gate.
   # Main pushes, nightly schedules and manual dispatches always run every check.
   changes:
     if: ${{ !(startsWith(github.head_ref, 'lead/train-') && github.event.pull_request.head.repo.full_name == github.repository) }}  # a landing train's tip: see the note above jobs

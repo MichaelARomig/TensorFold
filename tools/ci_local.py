@@ -248,7 +248,8 @@ def gpu_steps(backend, os_name, zig_bin, nvcc=None, sms="120,121", hipcc="/opt/r
     raise ValueError(f"unsupported GPU backend: {chosen}")
 
 
-def run_plan(root, steps, zig_bin, req_zig, dry_run=False, keep_going=False, require_zig=True):
+def run_plan(root, steps, zig_bin, req_zig, dry_run=False, keep_going=False, require_zig=True,
+             env_override=None, wrap_argv=None):
     """Execute or preview a list of Steps and return StepResult entries."""
     found_ver = zig_version(zig_bin) if zig_bin else ""
     zig_ok = bool(zig_bin) and found_ver == req_zig
@@ -281,12 +282,13 @@ def run_plan(root, steps, zig_bin, req_zig, dry_run=False, keep_going=False, req
             results.append(StepResult(step.name, "PLAN", 0, 0.0, cmd_str))
             continue
         workdir = (root / step.cwd) if step.cwd else root
-        print(f"==> {step.name}: {cmd_str}", flush=True)
+        argv = wrap_argv(step.argv, workdir) if wrap_argv else step.argv
+        print(f"==> {step.name}: {' '.join(argv)}", flush=True)
         t0 = time.monotonic()
-        env = dict(os.environ)
+        env = dict(env_override) if env_override is not None else dict(os.environ)
         if zig_bin and Path(zig_bin).is_file():
             env["PATH"] = str(Path(zig_bin).parent) + os.pathsep + env.get("PATH", "")
-        proc = subprocess.run(step.argv, cwd=str(workdir), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        proc = subprocess.run(argv, cwd=str(workdir), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         dt = round(time.monotonic() - t0, 2)
         output = proc.stdout or ""
         if output:

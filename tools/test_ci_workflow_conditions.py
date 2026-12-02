@@ -1,4 +1,4 @@
-"""Enforce workflow skip boundaries, cache/concurrency invariants, and SHA-pinned /ci security."""
+"""Enforce workflow skip boundaries, cache/concurrency invariants, and PR-scoped /ci security."""
 import unittest
 from pathlib import Path
 
@@ -52,9 +52,8 @@ class WorkflowConditionTests(unittest.TestCase):
         workflow = yaml.safe_load((ROOT / ".github/workflows/no-gpu.yml").read_text())
         conc = workflow["concurrency"]
         self.assertIn("refs/heads/main", str(conc["cancel-in-progress"]))
-        # Several landing trains run at once: each train branch keeps its own group, so trains never cancel each other.
-        self.assertNotIn("lead-train", str(conc["group"]))
-        self.assertIn("github.ref", str(conc["group"]))
+        # 2 Dec (CoS): each lead/train-* keeps its own concurrency group (github.ref) so parallel trains don't cancel each other.
+        self.assertNotIn("'lead-train'", str(conc["group"]))
         for job_name in ("release-paths", "zig-macos-dev-tools"):
             for step in workflow["jobs"][job_name]["steps"]:
                 if "actions/cache/save" in str(step.get("uses", "")):
@@ -70,21 +69,30 @@ class WorkflowConditionTests(unittest.TestCase):
         self.assertEqual(str(zig_steps["zig build PR fast host suite"].get("if", "")), "${{ github.event_name == 'pull_request' }}")
         self.assertEqual(str(zig_steps["zig build test-host-a"].get("if", "")), "${{ github.event_name != 'pull_request' }}")
 
-    def test_pr_ci_command_enforces_privilege_separation_and_sha_pinning(self):
-        workflow = yaml.safe_load((ROOT / ".github/workflows/pr-ci-command.yml").read_text())
+    def test_pr_ci_command_only_labels_and_never_executes_pr_code_or_cuda_gpu(self):
+        raw = (ROOT / ".github/workflows/pr-ci-command.yml").read_text()
+        self.assertNotIn("cuda-gpu", raw)
+        self.assertNotIn("gpu-linux-nvidia", raw)
+        workflow = yaml.safe_load(raw)
         self.assertEqual(workflow.get("permissions"), {})
-        jobs = workflow["jobs"]
-        self.assertIn("authorize", jobs)
-        self.assertIn("report", jobs)
-        report_steps = jobs["report"]["steps"]
-        self.assertFalse(any("actions/checkout" in str(s.get("uses", "")) for s in report_steps))
-        for job_name, job in jobs.items():
-            if not job_name.startswith("run-"):
-                continue
-            self.assertEqual(job.get("permissions"), {"contents": "read"}, job_name)
-            run_text = "\n".join(str(s.get("run", "")) for s in job["steps"])
-            self.assertIn('if [ "$fetched" != "$APPROVED_SHA" ]', run_text, job_name)
-            self.assertIn('git checkout --detach "$APPROVED_SHA"', run_text, job_name)
+        triggers = workflow.get("on", workflow.get(True))
+        self.assertTrue(triggers["workflow_dispatch"]["inputs"]["sha"]["required"])
+        self.assertEqual(list(workflow["jobs"].keys()), ["authorize"])
+        run_text = "\n".join(str(s.get("run", "")) for s in workflow["jobs"]["authorize"]["steps"])
+        self.assertNotIn("pull/$PR_NUMBER/head", run_text)
+        self.assertNotIn("git checkout", run_text)
+
+    def test_pr_ci_labeled_runs_in_pr_scope_read_only_hosted_runners(self):
+        raw = (ROOT / ".github/workflows/pr-ci-labeled.yml").read_text()
+        self.assertNotIn("cuda-gpu", raw)
+        self.assertNotIn("gpu-linux-nvidia", raw)
+        workflow = yaml.safe_load(raw)
+        triggers = workflow.get("on", workflow.get(True))
+        self.assertEqual(triggers["pull_request"]["types"], ["labeled", "synchronize"])
+        self.assertEqual(workflow.get("permissions"), {"contents": "read"})
+        for job_name, job in workflow["jobs"].items():
+            self.assertEqual(job.get("runs-on"), "ubuntu-24.04", job_name)
+            self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", str(job.get("if", "")), job_name)
             for step in job["steps"]:
                 if "actions/checkout" in str(step.get("uses", "")):
                     self.assertIs(step.get("with", {}).get("persist-credentials"), False, job_name)

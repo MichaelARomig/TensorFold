@@ -1,7 +1,7 @@
 # Contributor and PR CI
 
-TensorFold separates fast PR feedback, full No-GPU host builds, and GPU/hardware checks so external contributors get
-quick results without exposing privileged runners or requiring extra infrastructure.
+TensorFold separates fast PR feedback, full No-GPU host builds, and hardware checks so external contributors get
+quick results on ephemeral GitHub-hosted runners without exposing privileged boxes or secrets.
 
 ## 1. Automatic checks on every pull request
 
@@ -10,12 +10,12 @@ All PR workflows run on GitHub-hosted ephemeral runners with `permissions: conte
 - **`PR fast checks` (`.github/workflows/pr-fast.yml`):** runs in ~1 minute on every PR (including forks):
   `tools/pr_check.py` (600-line cap, lean diff, import cycles, hygiene warnings), `git diff --check`, CUDA primitive
   and PDL SASS fixture checks, CI tool tests, `zig fmt --check`, and Windows portable-name checks.
-- **`No GPU` (`.github/workflows/no-gpu.yml`):** classifies changed paths with the base branch's `tools/ci_scope.py`
-  so docs-, app-, or web-only PRs skip the Linux `pytest`, `benchmark-clients`, and `zig` jobs while engine PRs run
-  them on a warm `.zig-cache` (`env_names.py` runs after cache restore). Pushes to `main` let an in-progress run
-  finish and save fresh caches, `release-paths` and `zig-macos-dev-tools` deduplicate caches by shared-source hash to
-  stay under GitHub's 10 GB cache limit, and `lead/train-*` dispatches share one concurrency group so newer trains
-  cancel superseded ones.
+- **`No GPU` (`.github/workflows/no-gpu.yml`):** classifies changed paths with `tools/ci_scope.py` so docs-, app-, or
+  web-only PRs skip irrelevant Linux jobs, runs parallel `pytest -n auto`, and runs the fast Linux Zig host suite
+  (`test test-cuda-host test-host-ci-linux-fast`) on PRs while keeping full `test-host-a`, `zig-b`, Windows, macOS,
+  and `release-paths` on `main`, nightly, and manual dispatch. Pushes to `main` let an in-progress run finish to save
+  fresh caches, `release-paths` and `zig-macos-dev-tools` deduplicate cache keys by shared-source hash, and each
+  `lead/train-*` branch keeps its own concurrency group. Full local CI on the landing train remains the merge gate.
 - **Scoped workflows:** `app.yml`, `web.yml`, `pack-compare.yml`, and `runtime-feed-checks.yml` run on matching paths
   and all expose `workflow_dispatch` so fork owners can run them manually on their own fork before opening a PR.
 
@@ -34,55 +34,45 @@ python3 tools/ci_local.py --mode changed --dry-run   # preview commands without 
 `--markdown` prints a redacted receipt (home paths, hostnames, and non-loopback IPv4 addresses masked) ready to paste
 into the PR template.
 
-## 3. On-demand PR checks via `/ci` comments (no extra boxes)
+## 3. On-demand PR checks via `/ci` comments (PR-scoped, no self-hosted runners)
 
-Maintainers and collaborators can trigger SHA-pinned checks on any PR (including forks) by commenting on the PR:
+Maintainers with `write`, `maintain`, or `admin` permission can trigger on-demand checks on an open PR by pinning its
+exact full 40-character head SHA:
 
 | Command | Who can run | Where it runs | What it checks |
 | --- | --- | --- | --- |
-| `/ci` or `/ci fast [sha]` | Triage / Write / Admin | `ubuntu-24.04` | Fast PR gate on the pinned head SHA |
-| `/ci full [sha]` | Triage / Write / Admin | `ubuntu-24.04` | Full Linux No-GPU Zig host suite |
-| `/ci cuda-compile [sm=120,121] [sha]` | Triage / Write / Admin | `ubuntu-24.04` (no GPU) | Installs `nvcc` + `cuobjdump`, compiles CUDA fatbins/contract images/CLI, runs `check-pdl-loads` |
-| `/ci cuda-gpu [sm=120,121] [sha]` | Write / Admin (`pr-gpu-ci` env) | GitHub-hosted GPU runner (`TF_CUDA_GPU_RUNNER`) | Full `tf-cuda-test kernel-contract` and `kernel-contract-limits` on a live NVIDIA GPU |
+| `/ci fast <40-char-sha>` | Write / Maintain / Admin | `ubuntu-24.04` (PR scope) | Fast PR gate on the PR head |
+| `/ci full <40-char-sha>` | Write / Maintain / Admin | `ubuntu-24.04` (PR scope) | Full Linux No-GPU Zig host suite (`test-host-a` + `test-host-b`) |
+| `/ci cuda-compile <40-char-sha>` | Write / Maintain / Admin | `ubuntu-24.04` (PR scope) | Installs `nvcc` + `cuobjdump`, compiles CUDA fatbins/contract images/CLI, runs `check-pdl-loads` |
 
-Security properties of `.github/workflows/pr-ci-command.yml`:
-- The `authorize` job runs only default-branch code, checks both `author_association` and collaborator permission, and
-  resolves the PR's immutable 40-character `head.sha`.
-- Every `run-*` job has `permissions: contents: read`, `persist-credentials: false`, zero secrets, and aborts if
-  `FETCH_HEAD` moved away from the approved SHA.
-- The `report` job never checks out PR code and publishes a `ci/<target>` commit status plus PR summary comment from
-  GitHub's job results alone.
+Security properties of `.github/workflows/pr-ci-command.yml` and `.github/workflows/pr-ci-labeled.yml`:
+- `pr-ci-command.yml` runs ONLY default-branch code, checks `author_association` plus `write`/`maintain`/`admin`
+  collaborator permission, requires an exact 40-character `head.sha` match, and only applies the matching `ci:<target>`
+  label — it never checks out or executes PR code in `main`'s cache scope.
+- `pr-ci-labeled.yml` triggers on `pull_request` (`labeled`, `synchronize`) with `permissions: contents: read`, zero
+  secrets, and GitHub-hosted `ubuntu-24.04` runners in the PR's own isolated cache scope.
 
-## 4. Running Metal or CUDA GPU PR checks from an existing machine (no daemon)
+## 4. Sandboxed local PR checks (`tools/ci_pr_run.py`)
 
-When a PR needs real Apple Silicon Metal (`M1`-`M5`) or specialized CUDA (`sm_120`/`sm_121`) hardware that hosted
-runners do not provide, run `tools/ci_pr_run.py` directly on an existing machine — no self-hosted runner daemon, no
-extra boxes, and no inbound access:
+When running host or hardware checks on an untrusted PR commit from a reviewer machine, `tools/ci_pr_run.py` enforces:
+- A mandatory full 40-character `--sha` pinned against the open PR's `head.sha` and `FETCH_HEAD`.
+- A fresh standalone temporary `git init` clone (never sharing the live repo's `.git` directory or hooks).
+- A minimal stripped execution environment with isolated `HOME`, `TMPDIR`, `ZIG_GLOBAL_CACHE_DIR`, and zero operator
+  credentials (`GH_TOKEN`, SSH keys, or `$HOME`).
+- Mandatory container (`--docker-image`, using `--network=none --cap-drop=ALL`) or dedicated OS user (`--run-as-user`)
+  isolation by default; bare host execution is refused unless `--allow-unsandboxed-host` is explicitly passed.
+- Minimal status-only PR comments (`--post`) that never echo PR stdout or `SUMMARY` lines.
 
 ```sh
-# Apple Silicon Mac (runs in an isolated detached temp worktree and cleans up automatically):
-python3 tools/ci_pr_run.py --pr 1234 --suite metal --post --status
-
-# Existing Linux CUDA box (pin optional --sha prefix to verify reviewed head):
-python3 tools/ci_pr_run.py --pr 1234 --suite cuda --nvcc /usr/local/cuda/bin/nvcc --sm 120 --post --status
+python3 tools/ci_pr_run.py --pr 1234 --sha <40-char-head-sha> --suite fast --docker-image ubuntu:24.04
 ```
-
-`--post` publishes a redacted PR summary comment (including kernel-contract `SUMMARY` lines), and `--status` posts a
-native `hw-ci/<suite>` commit status on the exact tested SHA.
 
 ## 5. One-time GitHub repository settings
 
-Configure these in `ashhart/TensorFold` on GitHub so external contributors are not blocked unnecessarily:
-
 1. **Fork PR auto-runs (Settings -> Actions -> General -> Fork pull request workflows from outside collaborators):**
-   choose *"Require approval for first-time contributors"* (or *"first-time contributors who are new to GitHub"*). Repeat
-   contributors then get automatic `PR fast checks` and `No GPU` runs on every push.
-2. **Delegate review approvals (Settings -> Collaborators and teams):** grant trusted regular contributors the
-   **Triage** role so they can approve fork runs and trigger `/ci fast`, `/ci full`, and `/ci cuda-compile`.
-3. **Optional GitHub-hosted GPU runner (for `/ci cuda-gpu`):**
-   - In **Settings -> Actions -> Runners**, add a GitHub-hosted GPU runner (no server management) and set repository
-     variable `TF_CUDA_GPU_RUNNER` to its runner label (default `gpu-linux-nvidia`).
-   - In **Settings -> Environments**, create `pr-gpu-ci` with Required Reviewers if you want a second approval click
-     before paid GPU minutes run.
-   - Optional variable `TF_CUDA_APT_VERSION` overrides the apt CUDA toolkit version used by `/ci cuda-compile`
-     (default `13-0`).
+   choose *"Require approval for first-time contributors who are new to GitHub"* (safe only while no self-hosted runner
+   is attached to the repository).
+2. **Optional Actions variables:** `TF_CUDA_APT_VERSION` (default `13-0`) and `TF_CUDA_COMPILE_SMS`
+   (default `80,86,89,120,121`) customize `/ci cuda-compile`.
+3. **SHA pinning (Settings -> Actions -> General):** all workflows pin third-party actions by full commit SHA, so
+   requiring full-length commit SHA pinning can be enabled cleanly.
