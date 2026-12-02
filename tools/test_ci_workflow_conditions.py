@@ -61,6 +61,15 @@ class WorkflowConditionTests(unittest.TestCase):
                     self.assertNotIn("github.sha", str(step["with"]["key"]), job_name)
                     self.assertIn("cache-hit != 'true'", str(step.get("if", "")), job_name)
 
+    def test_no_gpu_pr_runs_parallel_pytest_and_fast_zig_suite(self):
+        workflow = yaml.safe_load((ROOT / ".github/workflows/no-gpu.yml").read_text())
+        pytest_runs = "\n".join(str(s.get("run", "")) for s in workflow["jobs"]["pytest"]["steps"])
+        self.assertIn("pytest-xdist", pytest_runs)
+        self.assertIn("-n auto", pytest_runs)
+        zig_steps = {s.get("name"): s for s in workflow["jobs"]["zig"]["steps"] if s.get("name")}
+        self.assertEqual(str(zig_steps["zig build PR fast host suite"].get("if", "")), "${{ github.event_name == 'pull_request' }}")
+        self.assertEqual(str(zig_steps["zig build test-host-a"].get("if", "")), "${{ github.event_name != 'pull_request' }}")
+
     def test_pr_ci_command_enforces_privilege_separation_and_sha_pinning(self):
         workflow = yaml.safe_load((ROOT / ".github/workflows/pr-ci-command.yml").read_text())
         self.assertEqual(workflow.get("permissions"), {})

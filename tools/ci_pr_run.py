@@ -152,8 +152,9 @@ def main(argv=None):
         return 2
     print(f"PR #{meta['number']} ({repo}) by @{meta['author']}: {meta['title']}")
     print(f"Approved head SHA: {meta['head_sha']}  |  Suite: {args.suite}")
-    if not args.yes and not args.dry_run:
-        answer = input("Execute this PR commit in a temporary detached worktree? [y/N] ").strip().lower()
+    if not args.yes:
+        action = "Inspect this PR commit in a temporary detached worktree (dry-run)?" if args.dry_run else "Execute this PR commit in a temporary detached worktree?"
+        answer = input(f"{action} [y/N] ").strip().lower()
         if answer not in ("y", "yes"):
             print("Aborted.")
             return 1

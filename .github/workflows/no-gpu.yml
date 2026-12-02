@@ -117,8 +117,8 @@ jobs:
       - name: pytest from the root, as an outside evaluator runs it
         run: |
           python3 -m venv "$RUNNER_TEMP/pytest"
-          "$RUNNER_TEMP/pytest/bin/pip" install --quiet pytest pyyaml
-          "$RUNNER_TEMP/pytest/bin/python" -m pytest -q -p no:cacheprovider
+          "$RUNNER_TEMP/pytest/bin/pip" install --quiet pytest pytest-xdist pyyaml
+          "$RUNNER_TEMP/pytest/bin/python" -m pytest -q -n auto -p no:cacheprovider
   zig:
     needs: [changes]
     if: ${{ needs.changes.outputs.zig == 'true' }}
@@ -217,9 +217,15 @@ jobs:
             exit 0
           fi
           python3 -m unittest discover -s tools/zig -p host_tests_test.py -v
+      # Pull requests run the fast Linux host suite so contributor feedback lands in minutes; full test-host-a (DeepSeek
+      # AOT + heavy nightly host suites) still runs on main, nightly schedule, and workflow_dispatch (and landing trains).
+      - name: zig build PR fast host suite
+        if: ${{ github.event_name == 'pull_request' }}
+        run: zig build -Dfixed-cpu test test-cuda-host test-host-ci-linux-fast --test-timeout 15m
       # The host aggregate is split across `zig` and `zig-b` (two runners, -j2 each) so both shards finish inside one
       # runner's budget; the `--test-timeout` still lets the DeepSeek AOT enumeration finish on hosted runners.
       - name: zig build test-host-a
+        if: ${{ github.event_name != 'pull_request' }}
         run: zig build -Dfixed-cpu test-host-a --test-timeout 20m
       # The kernel contract's limits gate: every registered launch against M1-M5 and sm_80/86/89/120/121, controls red.
       - name: zig build test-kernel-contract
