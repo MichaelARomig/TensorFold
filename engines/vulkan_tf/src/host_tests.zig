@@ -34,4 +34,8 @@ test {
     _ = @import("vk.zig");
     _ = @import("weights.zig");
     _ = @import("xdna_npu.zig");
+    _ = @import("kv_grow.zig");
+    _ = @import("vram.zig");
+    _ = @import("think_budget.zig");
+    _ = @import("effort.zig");
 }
