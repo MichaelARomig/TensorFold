@@ -6,6 +6,7 @@ on:
     paths: ["web/**", ".github/workflows/web.yml", "build.zig.zon"]
   pull_request:
     paths: ["web/**", ".github/workflows/web.yml", "build.zig.zon"]
+  workflow_dispatch:
 
 concurrency:
   # a pull request push cancels that PR's older run (18 Nov: 28 superseded runs sat queued); main pushes all run

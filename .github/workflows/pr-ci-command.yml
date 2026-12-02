@@ -1,0 +1,363 @@
+name: PR CI command
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+      target:
+        description: Check target to run on the PR head SHA
+        required: true
+        default: cuda-compile
+        type: choice
+        options:
+          - fast
+          - full
+          - cuda-compile
+          - cuda-gpu
+      sha:
+        description: Optional commit SHA (or 7+ hex prefix) to pin
+        required: false
+        default: ""
+        type: string
+      sm:
+        description: Comma-separated CUDA SMs (for cuda-compile / cuda-gpu)
+        required: false
+        default: "80,86,89,120,121"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: pr-ci-command-${{ github.event.issue.number || inputs.pr }}-${{ github.event.comment.id || github.run_id }}
+  cancel-in-progress: false
+
+# Security boundary:
+# - `authorize` runs only default-branch code, checks reviewer permission, and resolves the exact PR head SHA.
+# - Every `run-*` job has read-only contents permission, zero secrets, and refuses to run if FETCH_HEAD != approved SHA.
+# - `report` never checks out PR code and only posts status from trusted GitHub job results.
+jobs:
+  authorize:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request != null && startsWith(github.event.comment.body, '/ci'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    outputs:
+      authorized: ${{ steps.auth.outputs.authorized }}
+      pr: ${{ steps.auth.outputs.pr }}
+      sha: ${{ steps.auth.outputs.sha }}
+      base_ref: ${{ steps.auth.outputs.base_ref }}
+      target: ${{ steps.auth.outputs.target }}
+      sms: ${{ steps.auth.outputs.sms }}
+      reason: ${{ steps.auth.outputs.reason }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Authorize reviewer and pin exact PR head SHA
+        id: auth
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.issue.number || inputs.pr }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          AUTHOR_ASSOCIATION: ${{ github.event.comment.author_association }}
+          ACTOR: ${{ github.actor }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_SM: ${{ inputs.sm }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "authorized=false" >> "$GITHUB_OUTPUT"
+            echo "reason=invalid PR number" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pr_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+          head_sha=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["head"]["sha"])' <<< "$pr_json")
+          base_ref=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["base"]["ref"])' <<< "$pr_json")
+          echo "pr=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            export COMMENT_BODY="/ci $INPUT_TARGET sm=$INPUT_SM $INPUT_SHA"
+            assoc="OWNER"
+            perm="admin"
+          else
+            assoc="$AUTHOR_ASSOCIATION"
+            perm=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq .permission 2>/dev/null || echo "none")
+          fi
+          if python3 tools/ci_command.py \
+              --association "$assoc" \
+              --permission "$perm" \
+              --head-sha "$head_sha" \
+              --github-output "$GITHUB_OUTPUT"; then
+            if [ -n "$COMMENT_ID" ]; then
+              gh api -X POST "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content=rocket >/dev/null || true
+            fi
+          else
+            if [ -n "$COMMENT_ID" ]; then
+              gh api -X POST "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID/reactions" -f content=confused >/dev/null || true
+            fi
+          fi
+
+  run-fast:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.authorized == 'true' && needs.authorize.outputs.target == 'fast' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout exact approved PR SHA
+        env:
+          PR_NUMBER: ${{ needs.authorize.outputs.pr }}
+          APPROVED_SHA: ${{ needs.authorize.outputs.sha }}
+          BASE_REF: ${{ needs.authorize.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse --verify "refs/remotes/origin/$BASE_REF" >/dev/null 2>&1; then
+            git fetch --no-tags origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          fi
+          git fetch --no-tags origin "pull/$PR_NUMBER/head"
+          fetched=$(git rev-parse FETCH_HEAD)
+          if [ "$fetched" != "$APPROVED_SHA" ]; then
+            echo "PR head moved after approval ($fetched != $APPROVED_SHA); refusing to run." >&2
+            exit 1
+          fi
+          git checkout --detach "$APPROVED_SHA"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Run fast PR checks
+        env:
+          BASE_REF: ${{ needs.authorize.outputs.base_ref }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr }}
+        run: |
+          set -euo pipefail
+          python3 tools/pr_check.py --base "origin/$BASE_REF" --pr "$PR_NUMBER"
+          git diff --check "$(git merge-base HEAD "origin/$BASE_REF")"..HEAD
+          python3 tools/zig/cuda_common_check.py
+          python3 tools/zig/cuda_fragment_check.py
+          python3 -m unittest discover -s tools/zig -p cuda_common_check_test.py -v
+          python3 tools/test_pdl_early_loads.py -v
+          zig fmt --check build.zig zig
+          zig test zig/tests/portable_names.zig
+
+  run-full:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.authorized == 'true' && needs.authorize.outputs.target == 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Checkout exact approved PR SHA
+        env:
+          PR_NUMBER: ${{ needs.authorize.outputs.pr }}
+          APPROVED_SHA: ${{ needs.authorize.outputs.sha }}
+          BASE_REF: ${{ needs.authorize.outputs.base_ref }}
+        run: |
+          set -euo pipefail
+          if ! git rev-parse --verify "refs/remotes/origin/$BASE_REF" >/dev/null 2>&1; then
+            git fetch --no-tags origin "refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF"
+          fi
+          git fetch --no-tags origin "pull/$PR_NUMBER/head"
+          fetched=$(git rev-parse FETCH_HEAD)
+          if [ "$fetched" != "$APPROVED_SHA" ]; then
+            echo "PR head moved after approval ($fetched != $APPROVED_SHA); refusing to run." >&2
+            exit 1
+          fi
+          git checkout --detach "$APPROVED_SHA"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+          use-cache: false
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .zig-cache
+          key: zig-build-v3-Linux-0.17.0-${{ needs.authorize.outputs.sha }}
+          restore-keys: zig-build-v3-Linux-0.17.0-
+      - name: Let a restored cache fit this checkout
+        run: zig run -OReleaseFast -mcpu=baseline tools/zig/zig_cache_restat.zig -- .zig-cache "$(dirname "$(command -v zig)")/lib" --prune || true
+      - name: Run full Linux no-GPU host suite
+        run: |
+          set -euo pipefail
+          python3 tools/zig/env_names.py
+          python3 -m unittest discover -s tools/zig -p env_names_test.py -v
+          zig build -Dfixed-cpu test-host-a --test-timeout 20m
+          zig build -Dfixed-cpu test-host-b --test-timeout 20m
+          zig build -Dfixed-cpu test-kernel-contract
+          zig build -Dfixed-cpu test-golden
+          zig build -Dfixed-cpu test-gradient-serving test-qwen-serving-host test-glm-pdl-scan
+          zig build -Dfixed-cpu test-server-security test-pull-security
+          zig build -Dfixed-cpu fuzz-cortheon
+          zig build -Dfixed-cpu check-release-paths
+
+  run-cuda-compile:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.authorized == 'true' && needs.authorize.outputs.target == 'cuda-compile' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Checkout exact approved PR SHA
+        env:
+          PR_NUMBER: ${{ needs.authorize.outputs.pr }}
+          APPROVED_SHA: ${{ needs.authorize.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "pull/$PR_NUMBER/head"
+          fetched=$(git rev-parse FETCH_HEAD)
+          if [ "$fetched" != "$APPROVED_SHA" ]; then
+            echo "PR head moved after approval ($fetched != $APPROVED_SHA); refusing to run." >&2
+            exit 1
+          fi
+          git checkout --detach "$APPROVED_SHA"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Install NVIDIA CUDA compiler toolkit (no GPU required)
+        env:
+          CUDA_APT: ${{ vars.TF_CUDA_APT_VERSION || '13-0' }}
+        run: |
+          set -euo pipefail
+          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            "cuda-nvcc-$CUDA_APT" \
+            "cuda-cudart-dev-$CUDA_APT" \
+            "cuda-cccl-$CUDA_APT" \
+            "cuda-cuobjdump-$CUDA_APT"
+          nvcc_path=$(ls /usr/local/cuda-*/bin/nvcc | sort -V | tail -n 1)
+          echo "NVCC=$nvcc_path" >> "$GITHUB_ENV"
+          "$nvcc_path" --version
+      - name: Compile CUDA fatbins, contract images, CLI and PDL SASS checks
+        env:
+          SMS: ${{ needs.authorize.outputs.sms }}
+        run: |
+          set -euo pipefail
+          zig build -Dfixed-cpu fatbins kernel-contract-fatbins install-cuda-contract-runner compile-cuda-cli \
+            -Dnvcc="$NVCC" -Dsm="$SMS"
+          zig build -Dfixed-cpu check-pdl-loads -Dnvcc="$NVCC" -Dsm="$SMS"
+
+  run-cuda-gpu:
+    needs: [authorize]
+    if: ${{ needs.authorize.outputs.authorized == 'true' && needs.authorize.outputs.target == 'cuda-gpu' }}
+    environment: pr-gpu-ci
+    runs-on: ${{ vars.TF_CUDA_GPU_RUNNER || 'gpu-linux-nvidia' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Checkout exact approved PR SHA
+        env:
+          PR_NUMBER: ${{ needs.authorize.outputs.pr }}
+          APPROVED_SHA: ${{ needs.authorize.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "pull/$PR_NUMBER/head"
+          fetched=$(git rev-parse FETCH_HEAD)
+          if [ "$fetched" != "$APPROVED_SHA" ]; then
+            echo "PR head moved after approval ($fetched != $APPROVED_SHA); refusing to run." >&2
+            exit 1
+          fi
+          git checkout --detach "$APPROVED_SHA"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.0
+          use-cache: false
+      - name: Locate nvcc and verify GPU visibility
+        run: |
+          set -euo pipefail
+          nvidia-smi
+          nvcc_path=$(command -v nvcc || ls /usr/local/cuda*/bin/nvcc 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$nvcc_path" ]; then
+            echo "nvcc not found on runner" >&2
+            exit 1
+          fi
+          echo "NVCC=$nvcc_path" >> "$GITHUB_ENV"
+          "$nvcc_path" --version
+      - name: Build and run CUDA kernel contract and limits on GPU
+        env:
+          SMS: ${{ needs.authorize.outputs.sms }}
+        run: |
+          set -euo pipefail
+          zig build fatbins kernel-contract-fatbins install-cuda-contract-runner check-pdl-loads \
+            -Dnvcc="$NVCC" -Dsm="$SMS"
+          ./zig-out/bin/tf-cuda-test info
+          ./zig-out/bin/tf-cuda-test kernel-contract
+          ./zig-out/bin/tf-cuda-test kernel-contract-limits zig-out/fatbin
+
+  report:
+    needs: [authorize, run-fast, run-full, run-cuda-compile, run-cuda-gpu]
+    if: ${{ always() && needs.authorize.outputs.authorized == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Publish commit status and PR summary comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.authorize.outputs.pr }}
+          SHA: ${{ needs.authorize.outputs.sha }}
+          TARGET: ${{ needs.authorize.outputs.target }}
+          RES_FAST: ${{ needs.run-fast.result }}
+          RES_FULL: ${{ needs.run-full.result }}
+          RES_CUDA_COMPILE: ${{ needs.run-cuda-compile.result }}
+          RES_CUDA_GPU: ${{ needs.run-cuda-gpu.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            fast) result="$RES_FAST" ;;
+            full) result="$RES_FULL" ;;
+            cuda-compile) result="$RES_CUDA_COMPILE" ;;
+            cuda-gpu) result="$RES_CUDA_GPU" ;;
+            *) result="failure" ;;
+          esac
+          if [ "$result" = "success" ]; then
+            state="success"
+            desc="/ci $TARGET passed"
+            badge="PASS"
+          else
+            state="failure"
+            desc="/ci $TARGET $result"
+            badge="FAIL ($result)"
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+            -f state="$state" \
+            -f context="ci/$TARGET" \
+            -f description="$desc" \
+            -f target_url="$RUN_URL" >/dev/null
+          gh pr comment "$PR_NUMBER" --body "\`/ci $TARGET\` on \`${SHA:0:12}\`: **$badge** — [workflow run]($RUN_URL)" >/dev/null
