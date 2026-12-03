@@ -16,7 +16,7 @@ NON_ZIG_WORKFLOWS = {
     ".github/workflows/app.yml",
     ".github/workflows/container-release.yml",
     ".github/workflows/pack-compare.yml",
-    ".github/workflows/pr-ci-command.yml",
+    ".github/workflows/pr-ci-labeled.yml",
     ".github/workflows/runtime-feed-checks.yml",
     ".github/workflows/runtime-feed.yml",
     ".github/workflows/runtime-release-trigger.yml",

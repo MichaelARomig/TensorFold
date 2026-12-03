@@ -1,4 +1,4 @@
-"""Enforce workflow skip boundaries, cache/concurrency invariants, and PR-scoped /ci security."""
+"""Enforce workflow skip boundaries, cache/concurrency invariants, and PR-scoped labeled CI security."""
 import re
 import unittest
 from pathlib import Path
@@ -70,18 +70,12 @@ class WorkflowConditionTests(unittest.TestCase):
         self.assertEqual(str(zig_steps["zig build PR fast host suite"].get("if", "")), "${{ github.event_name == 'pull_request' }}")
         self.assertEqual(str(zig_steps["zig build test-host-a"].get("if", "")), "${{ github.event_name != 'pull_request' }}")
 
-    def test_pr_ci_command_only_labels_and_never_executes_pr_code_or_cuda_gpu(self):
-        raw = (ROOT / ".github/workflows/pr-ci-command.yml").read_text()
-        self.assertNotIn("cuda-gpu", raw)
-        self.assertNotIn("gpu-linux-nvidia", raw)
-        workflow = yaml.safe_load(raw)
-        self.assertEqual(workflow.get("permissions"), {})
-        triggers = workflow.get("on", workflow.get(True))
-        self.assertTrue(triggers["workflow_dispatch"]["inputs"]["sha"]["required"])
-        self.assertEqual(list(workflow["jobs"].keys()), ["authorize"])
-        run_text = "\n".join(str(s.get("run", "")) for s in workflow["jobs"]["authorize"]["steps"])
-        self.assertNotIn("pull/$PR_NUMBER/head", run_text)
-        self.assertNotIn("git checkout", run_text)
+    def test_no_issue_comment_ci_workflow_exists(self):
+        self.assertFalse((ROOT / ".github/workflows/pr-ci-command.yml").exists())
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            workflow = yaml.safe_load(path.read_text())
+            triggers = workflow.get("on", workflow.get(True))
+            self.assertNotIn("issue_comment", triggers, path.name)
 
     def test_pr_ci_labeled_runs_in_pr_scope_read_only_hosted_runners(self):
         raw = (ROOT / ".github/workflows/pr-ci-labeled.yml").read_text()

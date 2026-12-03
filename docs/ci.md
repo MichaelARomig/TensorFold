@@ -1,7 +1,7 @@
 # Contributor and PR CI
 
-TensorFold separates fast PR feedback, full No-GPU host builds, and hardware checks so external contributors get
-quick results on ephemeral GitHub-hosted runners without exposing privileged boxes or secrets.
+TensorFold separates fast PR feedback, full No-GPU host builds, and label-triggered hosted checks so external
+contributors get quick results on ephemeral GitHub-hosted runners without exposing privileged boxes or secrets.
 
 ## 1. Automatic checks on every pull request
 
@@ -34,45 +34,31 @@ python3 tools/ci_local.py --mode changed --dry-run   # preview commands without 
 `--markdown` prints a redacted receipt (home paths, hostnames, and non-loopback IPv4 addresses masked) ready to paste
 into the PR template.
 
-## 3. On-demand PR checks via `/ci` comments (PR-scoped, no self-hosted runners)
+## 3. On-demand PR checks via maintainer labels (PR-scoped, hosted runners only)
 
-Maintainers with `write`, `maintain`, or `admin` permission can trigger on-demand checks on an open PR by pinning its
-exact full 40-character head SHA:
+Maintainers can trigger heavier on-demand checks on any open PR directly from GitHub's PR label sidebar (or via
+`gh pr edit <N> --add-label <label>`). No `issue_comment` trigger, PAT, or self-hosted runner is involved:
 
-| Command | Who can run | Where it runs | What it checks |
-| --- | --- | --- | --- |
-| `/ci fast <40-char-sha>` | Write / Maintain / Admin | `ubuntu-24.04` (PR scope) | Fast PR gate on the PR head |
-| `/ci full <40-char-sha>` | Write / Maintain / Admin | `ubuntu-24.04` (PR scope) | Full Linux No-GPU Zig host suite (`test-host-a` + `test-host-b`) |
-| `/ci cuda-compile <40-char-sha>` | Write / Maintain / Admin | `ubuntu-24.04` (PR scope) | Installs `nvcc` + `cuobjdump`, compiles CUDA fatbins/contract images/CLI, runs `check-pdl-loads` |
+| Label | Where it runs | What it checks |
+| --- | --- | --- |
+| `ci:fast` | `ubuntu-24.04` (PR scope) | Fast PR gate on the PR head |
+| `ci:full` | `ubuntu-24.04` (PR scope) | Full Linux No-GPU Zig host suite (`test-host-a` + `test-host-b`) |
+| `ci:cuda-compile` | `ubuntu-24.04` (PR scope) | Installs `nvcc` + `cuobjdump`, compiles CUDA fatbins/contract images/CLI, runs `check-pdl-loads` |
 
-Security properties of `.github/workflows/pr-ci-command.yml` and `.github/workflows/pr-ci-labeled.yml`:
-- `pr-ci-command.yml` runs ONLY default-branch code, checks `author_association` plus `write`/`maintain`/`admin`
-  collaborator permission, requires an exact 40-character `head.sha` match, and only applies the matching `ci:<target>`
-  label — it never checks out or executes PR code in `main`'s cache scope.
-- `pr-ci-labeled.yml` triggers on `pull_request` (`labeled`, `synchronize`) with `permissions: contents: read`, zero
-  secrets, and GitHub-hosted `ubuntu-24.04` runners in the PR's own isolated cache scope.
+Security properties of `.github/workflows/pr-ci-labeled.yml`:
+- Triggers on `pull_request` (`labeled`, `synchronize`) with `permissions: contents: read`, `persist-credentials: false`,
+  zero secrets, and GitHub-hosted `ubuntu-24.04` runners in the PR's own isolated cache scope (PR code cannot write
+  `main`'s Actions cache).
+- Because GitHub enforces repository label permissions natively, only collaborators with label permission can apply
+  `ci:*` labels; once labeled, subsequent pushes re-run the check automatically until the label is removed.
 
-## 4. Sandboxed local PR checks (`tools/ci_pr_run.py`)
-
-When running host or hardware checks on an untrusted PR commit from a reviewer machine, `tools/ci_pr_run.py` enforces:
-- A mandatory full 40-character `--sha` pinned against the open PR's `head.sha` and `FETCH_HEAD`.
-- A fresh standalone temporary `git init` clone (never sharing the live repo's `.git` directory or hooks).
-- A minimal stripped execution environment with isolated `HOME`, `TMPDIR`, `ZIG_GLOBAL_CACHE_DIR`, and zero operator
-  credentials (`GH_TOKEN`, SSH keys, or `$HOME`).
-- Mandatory container (`--docker-image`, using `--network=none --cap-drop=ALL`) or dedicated OS user (`--run-as-user`)
-  isolation by default; bare host execution is refused unless `--allow-unsandboxed-host` is explicitly passed.
-- Minimal status-only PR comments (`--post`) that never echo PR stdout or `SUMMARY` lines.
-
-```sh
-python3 tools/ci_pr_run.py --pr 1234 --sha <40-char-head-sha> --suite fast --docker-image ubuntu:24.04
-```
-
-## 5. One-time GitHub repository settings
+## 4. One-time GitHub repository settings
 
 1. **Fork PR auto-runs (Settings -> Actions -> General -> Fork pull request workflows from outside collaborators):**
    choose *"Require approval for first-time contributors who are new to GitHub"* (safe only while no self-hosted runner
    is attached to the repository).
 2. **Optional Actions variables:** `TF_CUDA_APT_VERSION` (default `13-0`) and `TF_CUDA_COMPILE_SMS`
-   (default `80,86,89,120,121`) customize `/ci cuda-compile`.
-3. **SHA pinning (Settings -> Actions -> General):** all workflows pin third-party actions by full commit SHA, so
-   requiring full-length commit SHA pinning can be enabled cleanly.
+   (default `80,86,89,120,121`) customize `ci:cuda-compile`.
+3. **SHA pinning (Settings -> Actions -> General):** every workflow in `.github/workflows/` pins all third-party
+   actions by full 40-character commit SHA (enforced by `tools/test_ci_workflow_conditions.py`), so requiring
+   full-length commit SHA pinning can be enabled cleanly once this change lands on `main`.
